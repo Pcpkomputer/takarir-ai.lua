@@ -37,6 +37,41 @@ local PROVIDERS = {
   PROVIDER_GEMINI_API,
 }
 
+local MODEL_PRESET_AUTO = "Auto (Provider Default)"
+local MODEL_PRESET_DEFAULT = "agy: gemini-4-neon-low"
+local MODEL_PRESET_CUSTOM = "Custom (use box below)"
+
+local MODEL_PRESETS = {
+  MODEL_PRESET_AUTO,
+  MODEL_PRESET_DEFAULT,
+  "agy: gemini-4-neon-medium",
+  "agy: gemini-4-neon-high",
+  "agy: gemini-4-neon-xhigh",
+  "agy: gemini-4-carbon-low",
+  "agy: gemini-4-carbon-medium",
+  "agy: gemini-4-carbon-high",
+  "agy: gemini-4-hydrogen-low",
+  "agy: gemini-4-hydrogen-medium",
+  "agy: gemini-4-hydrogen-high",
+  "agy: gemini-4-hydrogen-xhigh",
+  "agy: claude-sonnet-5-5-low",
+  "agy: claude-sonnet-5-5-medium",
+  "agy: claude-sonnet-5-5-high",
+  "agy: claude-opus-5-5-low",
+  "agy: claude-opus-5-5-medium",
+  "agy: claude-opus-5-5-high",
+  "claude: haiku",
+  "claude: sonnet",
+  "claude: opus",
+  "codex: gpt-6-luna",
+  "codex: gpt-6.2-sol",
+  "codex: gpt-6.3-astra",
+  "gemini: flash",
+  "gemini: flash-lite",
+  "gemini: pro",
+  MODEL_PRESET_CUSTOM,
+}
+
 local NON_DIALOGUE_STYLES = {
   signs = true,
   sign = true,
@@ -568,27 +603,54 @@ local function run_ps_prompt_cmd(cli_name, prompt_file, ps_invoke)
 end
 
 local function is_agy_model(model)
-  return model:match("^gemini%-4%-") ~= nil
+  local m = trim(model or ""):lower()
+  return m:match("^gemini%-4%-") ~= nil
+    or m:match("^claude%-sonnet%-5%-") ~= nil
+    or m:match("^claude%-opus%-5%-") ~= nil
 end
 
 local function is_claude_model(model)
-  local m = model:lower()
+  local m = trim(model or ""):lower()
+  if is_agy_model(m) then
+    return false
+  end
   return m == "haiku" or m == "sonnet" or m == "opus" or m:match("^claude%-") ~= nil
 end
 
+local function is_codex_model(model)
+  local m = trim(model or ""):lower()
+  return m:match("^gpt%-") ~= nil or m:match("^o[134]%-") ~= nil or m == "codex-mini-latest"
+end
+
 local function is_gemini_cli_model(model)
-  local m = model:lower()
-  return m:match("^gemini%-") ~= nil and not is_agy_model(m)
+  local m = trim(model or ""):lower()
+  return m == "flash"
+    or m == "flash-lite"
+    or m == "pro"
+    or m == "auto"
+    or (m:match("^gemini%-") ~= nil and not m:match("^gemini%-4%-"))
+end
+
+local function resolve_model(model_preset, custom_model)
+  local custom = trim(custom_model or "")
+  if custom ~= "" or model_preset == MODEL_PRESET_CUSTOM then
+    return custom
+  end
+  if not model_preset or model_preset == MODEL_PRESET_AUTO then
+    return ""
+  end
+  local stripped = model_preset:match("^[^:]+:%s*(.+)$")
+  return trim(stripped or model_preset)
 end
 
 local function call_agy(cli_path, model, prompt)
   local prompt_file = make_temp_file()
   write_file_all(prompt_file, prompt)
 
-  local effective_model = trim(model or "")
-  if effective_model == "" then
-    effective_model = DEFAULT_MODEL
-  end
+  local m = trim(model or "")
+  local effective_model = (m ~= "" and not is_claude_model(m) and not is_codex_model(m) and not is_gemini_cli_model(m))
+    and m
+    or DEFAULT_MODEL
 
   local ok_call, res = pcall(function()
     if IS_WINDOWS then
@@ -648,7 +710,7 @@ local function call_codex(cli_path, model, prompt)
   write_file_all(prompt_file, prompt)
 
   local m = trim(model or "")
-  local use_model = (m ~= "" and not is_agy_model(m))
+  local use_model = (m ~= "" and is_codex_model(m))
 
   local ok_call, res = pcall(function()
     if IS_WINDOWS then
@@ -1024,13 +1086,27 @@ local function run_takarir_ai(subtitles, selected_lines, active_line)
 
   dialog[#dialog + 1] = {
     class = "label",
-    label = "Model (optional for non-agy CLIs):",
+    label = "Model Preset:",
+    x = 0, y = y, width = 1, height = 1,
+  }
+  dialog[#dialog + 1] = {
+    class = "dropdown",
+    name = "model_preset",
+    items = MODEL_PRESETS,
+    value = MODEL_PRESET_DEFAULT,
+    x = 1, y = y, width = 1, height = 1,
+  }
+  y = y + 1
+
+  dialog[#dialog + 1] = {
+    class = "label",
+    label = "Custom Model (optional):",
     x = 0, y = y, width = 1, height = 1,
   }
   dialog[#dialog + 1] = {
     class = "edit",
-    name = "model",
-    value = DEFAULT_MODEL,
+    name = "custom_model",
+    value = "",
     x = 1, y = y, width = 1, height = 1,
   }
   y = y + 1
@@ -1155,6 +1231,8 @@ local function run_takarir_ai(subtitles, selected_lines, active_line)
     aegisub.progress.title(script_name)
   end
 
+  local resolved_model = resolve_model(res.model_preset, res.custom_model)
+
   for batch_idx = 1, total_batches do
     if aegisub.progress.is_cancelled() then
       return
@@ -1168,7 +1246,7 @@ local function run_takarir_ai(subtitles, selected_lines, active_line)
       translate_batch,
       provider,
       clis,
-      res.model or DEFAULT_MODEL,
+      resolved_model,
       api_key,
       batch
     )

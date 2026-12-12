@@ -93,7 +93,8 @@ After installing, restart Aegisub (or click **Automation → Automation... → R
      - `codex CLI`
      - `gemini CLI`
      - `Gemini REST API`
-   - **Model:** Defaults to `gemini-4-neon-low` (for `agy`). You can enter a custom model (e.g. `sonnet`, `opus`, `haiku`, `gpt-5.4`, `gemini-2.5-flash`) or leave blank. When using `claude`, `codex`, or `gemini`, `gemini-4-*` values are ignored so each CLI uses its own default model.
+   - **Model Preset:** Pick a preset for any supported provider (`Auto (Provider Default)`, `agy: gemini-4-neon-low` (default), `agy: gemini-4-neon-medium`, `agy: gemini-4-carbon-low`, `agy: gemini-4-hydrogen-low`, `agy: claude-sonnet-5-5-low`, `claude: haiku`, `claude: sonnet`, `claude: opus`, `codex: gpt-6-luna`, `codex: gpt-6.2-sol`, `codex: gpt-6.3-astra`, `gemini: flash`, `gemini: flash-lite`, `gemini: pro`, or `Custom (use box below)`). If you leave an `agy:` preset selected while switching Provider to `claude CLI`, `codex CLI`, or `gemini CLI`, the plugin automatically omits `--model`/`-m` so that CLI uses its own default.
+   - **Custom Model (optional):** Enter any custom model name to override the preset (or when `Custom (use box below)` is selected).
    - **Batch size:** Number of lines per request (`20`–`80`, default `70`).
    - **GEMINI_API_KEY:** Pre-filled from `GEMINI_API_KEY` env var if set; optional fallback.
    - **Styles to translate:** Non-dialogue styles (`Signs`, `Sign`, `Romaji`, `Kanji`, `OP`, `ED`) are unchecked by default.
