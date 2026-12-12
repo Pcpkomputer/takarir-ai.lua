@@ -14,17 +14,27 @@ script_version = "1.0.0"
 
 local IS_WINDOWS = package.config:sub(1, 1) == "\\"
 
+local DEFAULT_MODEL = "gemini-4-neon-low"
 local DEFAULT_BATCH_SIZE = 70
 local MIN_BATCH_SIZE = 20
 local MAX_BATCH_SIZE = 80
 local MAX_ATTEMPTS = 3
 local GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
 
-local MODELS = {
-  "gemini-4-neon-low",
-  "gemini-4-neon-medium",
-  "gemini-4-carbon-low",
-  "gemini-4-hydrogen-low",
+local PROVIDER_AUTO = "Auto (agy -> claude -> codex -> gemini -> API)"
+local PROVIDER_AGY = "agy CLI"
+local PROVIDER_CLAUDE = "claude CLI"
+local PROVIDER_CODEX = "codex CLI"
+local PROVIDER_GEMINI_CLI = "gemini CLI"
+local PROVIDER_GEMINI_API = "Gemini REST API"
+
+local PROVIDERS = {
+  PROVIDER_AUTO,
+  PROVIDER_AGY,
+  PROVIDER_CLAUDE,
+  PROVIDER_CODEX,
+  PROVIDER_GEMINI_CLI,
+  PROVIDER_GEMINI_API,
 }
 
 local NON_DIALOGUE_STYLES = {
@@ -442,8 +452,8 @@ local function is_executable(path)
   return rc == true or rc == 0
 end
 
-local function find_agy()
-  local which_cmd = IS_WINDOWS and "where agy" or "which agy"
+local function find_cli(name)
+  local which_cmd = IS_WINDOWS and ("where " .. name) or ("which " .. name)
   local ok, out = exec_capture(which_cmd)
   if ok then
     for line in out:gmatch("[^\r\n]+") do
@@ -460,22 +470,23 @@ local function find_agy()
     local appdata = os.getenv("APPDATA") or ""
     local userprofile = os.getenv("USERPROFILE") or ""
     if local_appdata ~= "" then
-      candidates[#candidates + 1] = local_appdata .. "\\Programs\\agy\\agy.exe"
-      candidates[#candidates + 1] = local_appdata .. "\\agy\\agy.exe"
+      candidates[#candidates + 1] = local_appdata .. "\\Programs\\" .. name .. "\\" .. name .. ".exe"
+      candidates[#candidates + 1] = local_appdata .. "\\" .. name .. "\\" .. name .. ".exe"
     end
     if appdata ~= "" then
-      candidates[#candidates + 1] = appdata .. "\\npm\\agy.cmd"
+      candidates[#candidates + 1] = appdata .. "\\npm\\" .. name .. ".cmd"
     end
     if userprofile ~= "" then
-      candidates[#candidates + 1] = userprofile .. "\\.local\\bin\\agy.exe"
-      candidates[#candidates + 1] = userprofile .. "\\.local\\bin\\agy.cmd"
+      candidates[#candidates + 1] = userprofile .. "\\.local\\bin\\" .. name .. ".exe"
+      candidates[#candidates + 1] = userprofile .. "\\.local\\bin\\" .. name .. ".cmd"
     end
   else
     local home = os.getenv("HOME") or ""
-    candidates[#candidates + 1] = "/opt/homebrew/bin/agy"
-    candidates[#candidates + 1] = "/usr/local/bin/agy"
+    candidates[#candidates + 1] = "/opt/homebrew/bin/" .. name
+    candidates[#candidates + 1] = "/usr/local/bin/" .. name
     if home ~= "" then
-      candidates[#candidates + 1] = home .. "/.local/bin/agy"
+      candidates[#candidates + 1] = home .. "/.local/bin/" .. name
+      candidates[#candidates + 1] = home .. "/.npm-global/bin/" .. name
     end
   end
 
@@ -486,6 +497,15 @@ local function find_agy()
   end
 
   return nil
+end
+
+local function discover_clis()
+  return {
+    agy = find_cli("agy"),
+    claude = find_cli("claude"),
+    codex = find_cli("codex"),
+    gemini = find_cli("gemini"),
+  }
 end
 
 --------------------------------------------------------------------------------
@@ -520,39 +540,168 @@ local function build_prompt(batch)
   return table.concat(lines, "\n")
 end
 
-local function call_agy(agy_path, model, prompt)
-  local prompt_file = make_temp_file()
-  write_file_all(prompt_file, prompt)
-
-  local cmd
-  if IS_WINDOWS then
-    local ps_script = table.concat({
-      "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
-      "$prompt = [System.IO.File]::ReadAllText(" .. ps_single_quote(prompt_file) .. ", [System.Text.Encoding]::UTF8)",
-      "& " .. ps_single_quote(agy_path) .. " --model " .. ps_single_quote(model) .. " -p $prompt --output-format text --disable-slash-commands",
-    }, "; ")
-    cmd = "powershell -NoProfile -ExecutionPolicy Bypass -Command " .. win_quote(ps_script)
-  else
-    cmd = shell_quote(agy_path)
-      .. " --model " .. shell_quote(model)
-      .. " -p \"$(cat " .. shell_quote(prompt_file) .. ")\""
-      .. " --output-format text --disable-slash-commands"
-  end
-
+local function run_cli_with_prompt_file(cli_name, cmd)
   local ok, stdout, stderr, rc = exec_capture(cmd)
-  os.remove(prompt_file)
-
   if not ok then
     local detail = trim(stderr) ~= "" and trim(stderr) or trim(stdout)
     if detail == "" then
       detail = "exit code " .. tostring(rc)
     end
-    error("agy failed: " .. detail)
+    error(cli_name .. " failed: " .. detail)
   end
 
   local res = trim(stdout)
   if res == "" then
-    error("agy returned an empty response")
+    error(cli_name .. " returned an empty response")
+  end
+  return res
+end
+
+local function run_ps_prompt_cmd(cli_name, prompt_file, ps_invoke)
+  local ps_script = table.concat({
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+    "$prompt = [System.IO.File]::ReadAllText(" .. ps_single_quote(prompt_file) .. ", [System.Text.Encoding]::UTF8)",
+    ps_invoke,
+  }, "; ")
+  local cmd = "powershell -NoProfile -ExecutionPolicy Bypass -Command " .. win_quote(ps_script)
+  return run_cli_with_prompt_file(cli_name, cmd)
+end
+
+local function is_agy_model(model)
+  return model:match("^gemini%-4%-") ~= nil
+end
+
+local function is_claude_model(model)
+  local m = model:lower()
+  return m == "haiku" or m == "sonnet" or m == "opus" or m:match("^claude%-") ~= nil
+end
+
+local function is_gemini_cli_model(model)
+  local m = model:lower()
+  return m:match("^gemini%-") ~= nil and not is_agy_model(m)
+end
+
+local function call_agy(cli_path, model, prompt)
+  local prompt_file = make_temp_file()
+  write_file_all(prompt_file, prompt)
+
+  local effective_model = trim(model or "")
+  if effective_model == "" then
+    effective_model = DEFAULT_MODEL
+  end
+
+  local ok_call, res = pcall(function()
+    if IS_WINDOWS then
+      local ps_invoke = "& " .. ps_single_quote(cli_path)
+        .. " --model " .. ps_single_quote(effective_model)
+        .. " -p $prompt --output-format text --disable-slash-commands"
+      return run_ps_prompt_cmd("agy", prompt_file, ps_invoke)
+    else
+      local cmd = shell_quote(cli_path)
+        .. " --model " .. shell_quote(effective_model)
+        .. " -p \"$(cat " .. shell_quote(prompt_file) .. ")\""
+        .. " --output-format text --disable-slash-commands"
+      return run_cli_with_prompt_file("agy", cmd)
+    end
+  end)
+  os.remove(prompt_file)
+  if not ok_call then
+    error(res)
+  end
+  return res
+end
+
+local function call_claude(cli_path, model, prompt)
+  local prompt_file = make_temp_file()
+  write_file_all(prompt_file, prompt)
+
+  local m = trim(model or "")
+  local use_model = (m ~= "" and is_claude_model(m))
+
+  local ok_call, res = pcall(function()
+    if IS_WINDOWS then
+      local ps_invoke = "& " .. ps_single_quote(cli_path)
+        .. " -p $prompt --output-format text --tools '' --no-session-persistence"
+      if use_model then
+        ps_invoke = ps_invoke .. " --model " .. ps_single_quote(m)
+      end
+      return run_ps_prompt_cmd("claude", prompt_file, ps_invoke)
+    else
+      local cmd = shell_quote(cli_path)
+        .. " -p \"$(cat " .. shell_quote(prompt_file) .. ")\""
+        .. " --output-format text --tools \"\" --no-session-persistence"
+      if use_model then
+        cmd = cmd .. " --model " .. shell_quote(m)
+      end
+      return run_cli_with_prompt_file("claude", cmd)
+    end
+  end)
+  os.remove(prompt_file)
+  if not ok_call then
+    error(res)
+  end
+  return res
+end
+
+local function call_codex(cli_path, model, prompt)
+  local prompt_file = make_temp_file()
+  write_file_all(prompt_file, prompt)
+
+  local m = trim(model or "")
+  local use_model = (m ~= "" and not is_agy_model(m))
+
+  local ok_call, res = pcall(function()
+    if IS_WINDOWS then
+      local ps_invoke = "$prompt | & " .. ps_single_quote(cli_path)
+        .. " exec --sandbox read-only --skip-git-repo-check"
+      if use_model then
+        ps_invoke = ps_invoke .. " -m " .. ps_single_quote(m)
+      end
+      ps_invoke = ps_invoke .. " -"
+      return run_ps_prompt_cmd("codex", prompt_file, ps_invoke)
+    else
+      local cmd = shell_quote(cli_path)
+        .. " exec --sandbox read-only --skip-git-repo-check"
+      if use_model then
+        cmd = cmd .. " -m " .. shell_quote(m)
+      end
+      cmd = cmd .. " - < " .. shell_quote(prompt_file)
+      return run_cli_with_prompt_file("codex", cmd)
+    end
+  end)
+  os.remove(prompt_file)
+  if not ok_call then
+    error(res)
+  end
+  return res
+end
+
+local function call_gemini_cli(cli_path, model, prompt)
+  local prompt_file = make_temp_file()
+  write_file_all(prompt_file, prompt)
+
+  local m = trim(model or "")
+  local use_model = (m ~= "" and is_gemini_cli_model(m))
+
+  local ok_call, res = pcall(function()
+    if IS_WINDOWS then
+      local ps_invoke = "& " .. ps_single_quote(cli_path) .. " -p $prompt"
+      if use_model then
+        ps_invoke = ps_invoke .. " -m " .. ps_single_quote(m)
+      end
+      return run_ps_prompt_cmd("gemini", prompt_file, ps_invoke)
+    else
+      local cmd = shell_quote(cli_path)
+        .. " -p \"$(cat " .. shell_quote(prompt_file) .. ")\""
+      if use_model then
+        cmd = cmd .. " -m " .. shell_quote(m)
+      end
+      return run_cli_with_prompt_file("gemini", cmd)
+    end
+  end)
+  os.remove(prompt_file)
+  if not ok_call then
+    error(res)
   end
   return res
 end
@@ -616,25 +765,68 @@ local function call_gemini_api(api_key, prompt)
   return trim(text)
 end
 
-local function invoke_backend(agy_path, model, api_key, prompt)
-  local errors = {}
+local function try_cli_backend(label, cli_path, call_fn, model, prompt, errors)
+  if not cli_path then
+    errors[#errors + 1] = label .. ": binary not found"
+    return nil
+  end
+  local ok, res = pcall(call_fn, cli_path, model, prompt)
+  if ok then
+    return res
+  end
+  errors[#errors + 1] = label .. ": " .. tostring(res)
+  return nil
+end
 
-  if agy_path then
-    local ok, res = pcall(call_agy, agy_path, model, prompt)
-    if ok then
-      return res
+local function invoke_backend(provider, clis, model, api_key, prompt)
+  local errors = {}
+  local key = trim(api_key or "")
+
+  if provider == PROVIDER_AGY then
+    local res = try_cli_backend("agy", clis.agy, call_agy, model, prompt, errors)
+    if res then return res end
+    error(table.concat(errors, " | "))
+  elseif provider == PROVIDER_CLAUDE then
+    local res = try_cli_backend("claude", clis.claude, call_claude, model, prompt, errors)
+    if res then return res end
+    error(table.concat(errors, " | "))
+  elseif provider == PROVIDER_CODEX then
+    local res = try_cli_backend("codex", clis.codex, call_codex, model, prompt, errors)
+    if res then return res end
+    error(table.concat(errors, " | "))
+  elseif provider == PROVIDER_GEMINI_CLI then
+    local res = try_cli_backend("gemini", clis.gemini, call_gemini_cli, model, prompt, errors)
+    if res then return res end
+    error(table.concat(errors, " | "))
+  elseif provider == PROVIDER_GEMINI_API then
+    if key == "" then
+      error("Gemini REST API selected, but GEMINI_API_KEY is empty")
     end
-    errors[#errors + 1] = tostring(res)
-  else
-    errors[#errors + 1] = "agy binary not found"
+    return call_gemini_api(key, prompt)
   end
 
-  if api_key and trim(api_key) ~= "" then
-    local ok, res = pcall(call_gemini_api, trim(api_key), prompt)
+  -- Auto: agy -> claude -> codex -> gemini -> API
+  local order = {
+    { label = "agy", path = clis.agy, fn = call_agy },
+    { label = "claude", path = clis.claude, fn = call_claude },
+    { label = "codex", path = clis.codex, fn = call_codex },
+    { label = "gemini", path = clis.gemini, fn = call_gemini_cli },
+  }
+  for _, entry in ipairs(order) do
+    local res = try_cli_backend(entry.label, entry.path, entry.fn, model, prompt, errors)
+    if res then
+      return res
+    end
+  end
+
+  if key ~= "" then
+    local ok, res = pcall(call_gemini_api, key, prompt)
     if ok then
       return res
     end
-    errors[#errors + 1] = tostring(res)
+    errors[#errors + 1] = "gemini-api: " .. tostring(res)
+  else
+    errors[#errors + 1] = "gemini-api: GEMINI_API_KEY not set"
   end
 
   error(table.concat(errors, " | "))
@@ -703,13 +895,13 @@ local function validate_batch_result(parsed, batch)
   return results
 end
 
-local function translate_batch(agy_path, model, api_key, batch)
+local function translate_batch(provider, clis, model, api_key, batch)
   local prompt = build_prompt(batch)
   local last_err = "Unknown error"
 
   for attempt = 1, MAX_ATTEMPTS do
     local ok, result = pcall(function()
-      local raw = invoke_backend(agy_path, model, api_key, prompt)
+      local raw = invoke_backend(provider, clis, model, api_key, prompt)
       local parsed = parse_json_response(raw)
       return validate_batch_result(parsed, batch)
     end)
@@ -775,8 +967,18 @@ local function run_takarir_ai(subtitles, selected_lines, active_line)
     return
   end
 
-  local agy_path = find_agy()
+  local clis = discover_clis()
   local env_api_key = os.getenv("GEMINI_API_KEY") or ""
+
+  local detected_names = {}
+  for _, name in ipairs({ "agy", "claude", "codex", "gemini" }) do
+    if clis[name] then
+      detected_names[#detected_names + 1] = name
+    end
+  end
+  local detected_label = #detected_names > 0
+    and table.concat(detected_names, ", ")
+    or "none (will use GEMINI_API_KEY if provided)"
 
   local scope_all = "All eligible lines"
   local scope_selected = string.format("Selected lines only (%d)", selected_count)
@@ -787,7 +989,7 @@ local function run_takarir_ai(subtitles, selected_lines, active_line)
 
   dialog[#dialog + 1] = {
     class = "label",
-    label = string.format("Backend: %s", agy_path and ("agy (" .. agy_path .. ")") or "agy not found (will use GEMINI_API_KEY if provided)"),
+    label = "Detected CLIs: " .. detected_label,
     x = 0, y = y, width = 2, height = 1,
   }
   y = y + 1
@@ -808,14 +1010,27 @@ local function run_takarir_ai(subtitles, selected_lines, active_line)
 
   dialog[#dialog + 1] = {
     class = "label",
-    label = "Model (agy):",
+    label = "Provider:",
     x = 0, y = y, width = 1, height = 1,
   }
   dialog[#dialog + 1] = {
     class = "dropdown",
+    name = "provider",
+    items = PROVIDERS,
+    value = PROVIDER_AUTO,
+    x = 1, y = y, width = 1, height = 1,
+  }
+  y = y + 1
+
+  dialog[#dialog + 1] = {
+    class = "label",
+    label = "Model (optional for non-agy CLIs):",
+    x = 0, y = y, width = 1, height = 1,
+  }
+  dialog[#dialog + 1] = {
+    class = "edit",
     name = "model",
-    items = MODELS,
-    value = MODELS[1],
+    value = DEFAULT_MODEL,
     x = 1, y = y, width = 1, height = 1,
   }
   y = y + 1
@@ -895,9 +1110,27 @@ local function run_takarir_ai(subtitles, selected_lines, active_line)
     return
   end
 
+  local provider = res.provider or PROVIDER_AUTO
   local api_key = trim(res.api_key or "")
-  if not agy_path and api_key == "" then
-    show_message("Cannot translate: `agy` CLI was not found and no GEMINI_API_KEY was provided.")
+  local has_any_cli = (clis.agy or clis.claude or clis.codex or clis.gemini) ~= nil
+
+  if provider == PROVIDER_AUTO and not has_any_cli and api_key == "" then
+    show_message("Cannot translate: no supported CLI (agy, claude, codex, gemini) was found and no GEMINI_API_KEY was provided.")
+    return
+  elseif provider == PROVIDER_AGY and not clis.agy then
+    show_message("Cannot translate: `agy` CLI was not found.")
+    return
+  elseif provider == PROVIDER_CLAUDE and not clis.claude then
+    show_message("Cannot translate: `claude` CLI was not found.")
+    return
+  elseif provider == PROVIDER_CODEX and not clis.codex then
+    show_message("Cannot translate: `codex` CLI was not found.")
+    return
+  elseif provider == PROVIDER_GEMINI_CLI and not clis.gemini then
+    show_message("Cannot translate: `gemini` CLI was not found.")
+    return
+  elseif provider == PROVIDER_GEMINI_API and api_key == "" then
+    show_message("Cannot translate: Gemini REST API selected, but GEMINI_API_KEY is empty.")
     return
   end
 
@@ -933,8 +1166,9 @@ local function run_takarir_ai(subtitles, selected_lines, active_line)
 
     local ok, batch_results_or_err = pcall(
       translate_batch,
-      agy_path,
-      res.model or MODELS[1],
+      provider,
+      clis,
+      res.model or DEFAULT_MODEL,
       api_key,
       batch
     )
